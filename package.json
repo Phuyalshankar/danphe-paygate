@@ -1,0 +1,11 @@
+{
+  "name": "danphe-paygate",
+  "version": "1.0.0",
+  "description": "Standalone Multi-Tenant Payment Gateway, Webhook & Receipt Microservice for Danphe",
+  "main": "paygate_server.js",
+  "scripts": {
+    "start": "node paygate_server.js",
+    "test": "node test/test_paygate_e2e.js"
+  },
+  "license": "MIT"
+}
