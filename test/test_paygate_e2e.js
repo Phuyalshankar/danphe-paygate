@@ -202,7 +202,8 @@ async function run() {
     }
     cpp.stop();
     await paygate.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await new Promise((r) => setTimeout(r, 150));
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 

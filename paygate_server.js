@@ -48,6 +48,9 @@ function createTokenTools(explicitSecret = '') {
       return { verifyToken: guard.verifyToken, issueToken: guard.issueToken };
     }
   }
+  if (!secret && String(process.env.DANPHE_ENV || '').toLowerCase() === 'production') {
+    throw new Error('Missing required DANPHE_AUTH_SECRET in production');
+  }
   const activeSecret = secret || 'danphe-paygate-dev-secret-change-in-production';
   return {
     issueToken(claims, ttlSec = 28800) {

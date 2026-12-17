@@ -4,47 +4,15 @@
  * Danphe PayGate Core — Shared Multi-Tenant Payment, Webhook & Receipt Engine
  * ═══════════════════════════════════════════════════════════════════════════
  * Single source of truth for:
- *   - Gateway catalog & HMAC-SHA256 webhook/checkout signature verification
  *   - Invoice fee checkout initiation with parent/student `:self` fence
  *   - Idempotent ACID settlement against MariaDB (`fee_invoices`, `payments`,
  *     `ledger_entries`, `audit_logs`, `notifications`)
+ *   - Provider verification delegation via `gateway_adapters.js`
  *   - Printable A4 & 80mm Thermal HTML receipt rendering
  */
 
 const crypto = require('crypto');
-
-const PROVIDER_CATALOG = Object.freeze({
-  esewa: {
-    key: 'esewa',
-    label: 'eSewa ePay v2',
-    envSecret: 'DANPHE_ESEWA_SECRET',
-    defaultSecret: 'danphe-esewa-dev-secret',
-    checkoutBase: 'https://rc-epay.esewa.com.np/api/epay/main/v2/form'
-  },
-  khalti: {
-    key: 'khalti',
-    label: 'Khalti ePayment v2',
-    envSecret: 'DANPHE_KHALTI_SECRET',
-    defaultSecret: 'danphe-khalti-dev-secret',
-    checkoutBase: 'https://a.khalti.com/api/v2/epayment/initiate/'
-  },
-  connectips: {
-    key: 'connectips',
-    label: 'ConnectIPS NCHL',
-    envSecret: 'DANPHE_CIPS_SECRET',
-    defaultSecret: 'danphe-cips-dev-secret',
-    checkoutBase: 'https://uat.connectips.com:7443/connectipswebgw/loginpage'
-  },
-  cash: {
-    key: 'cash',
-    label: 'Cash / Offline Replay',
-    envSecret: 'DANPHE_CASH_SECRET',
-    defaultSecret: 'danphe-cash-dev-secret',
-    checkoutBase: 'local://cash-counter'
-  }
-});
-
-const SUPPORTED_PROVIDERS = Object.freeze(Object.keys(PROVIDER_CATALOG));
+const adapters = require('./gateway_adapters');
 
 function escHtml(val) {
   return String(val ?? '')
@@ -52,47 +20,6 @@ function escHtml(val) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-}
-
-function getGatewaySecret(provider) {
-  const meta = PROVIDER_CATALOG[String(provider || '').toLowerCase()];
-  if (!meta) return '';
-  return process.env[meta.envSecret] || meta.defaultSecret;
-}
-
-function timingSafeHexEqual(expectedHex, providedHex) {
-  const a = Buffer.from(String(expectedHex || '').trim().toLowerCase(), 'utf8');
-  const b = Buffer.from(String(providedHex || '').trim().toLowerCase(), 'utf8');
-  if (!a.length || a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
-}
-
-/**
- * Computes HMAC-SHA256 webhook signature matching Danphe School webhook convention.
- * @param {string} provider
- * @param {Buffer|string} rawBodyBuf
- * @returns {string}
- */
-function computeWebhookSignature(provider, rawBodyBuf) {
-  const secret = getGatewaySecret(provider);
-  const buf = Buffer.isBuffer(rawBodyBuf) ? rawBodyBuf : Buffer.from(String(rawBodyBuf || ''), 'utf8');
-  return crypto.createHmac('sha256', secret).update(buf).digest('hex');
-}
-
-function verifyWebhookSignature(provider, rawBodyBuf, providedHex) {
-  if (!PROVIDER_CATALOG[String(provider || '').toLowerCase()] || !providedHex) return false;
-  return timingSafeHexEqual(computeWebhookSignature(provider, rawBodyBuf), providedHex);
-}
-
-function computeTxnSignature(schoolId, invoiceId, provider, amount, txnRef, authSecret) {
-  const payload = `${Number(schoolId)}|${Number(invoiceId)}|${String(provider).toLowerCase()}|${Number(amount).toFixed(2)}|${String(txnRef)}`;
-  const key = `${getGatewaySecret(provider)}:${String(authSecret || '')}`;
-  return crypto.createHmac('sha256', key).update(payload).digest('hex');
-}
-
-function verifyTxnSignature(schoolId, invoiceId, provider, amount, txnRef, providedSig, authSecret) {
-  if (!providedSig) return false;
-  return timingSafeHexEqual(computeTxnSignature(schoolId, invoiceId, provider, amount, txnRef, authSecret), providedSig);
 }
 
 function currentBsStamp() {
@@ -110,9 +37,9 @@ function canAccessStudent(claims, student) {
 /**
  * Initiates a signed gateway checkout order after verifying invoice due & ownership.
  */
-async function initiateCheckout(db, schoolId, claims, payload, authSecret = '') {
+async function initiateCheckout(db, schoolId, claims, payload, authSecret = '', opts = {}) {
   const provider = String(payload?.provider || 'esewa').toLowerCase();
-  const meta = PROVIDER_CATALOG[provider];
+  const meta = adapters.PROVIDER_CATALOG[provider];
   if (!meta) return { ok: false, status: 400, error: `Unsupported provider '${provider}'` };
 
   const invoiceId = Number(payload?.invoiceId || 0);
@@ -146,13 +73,25 @@ async function initiateCheckout(db, schoolId, claims, payload, authSecret = '') 
   }
 
   const txnRef = `PG-${schoolId}-${invoiceId}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-  const signature = computeTxnSignature(schoolId, invoiceId, provider, reqAmt, txnRef, authSecret);
+  const signature = adapters.computeTxnSignature(schoolId, invoiceId, provider, reqAmt, txnRef, authSecret);
+  const prep = await adapters.prepareProviderCheckout(provider, {
+    schoolId,
+    invoiceId,
+    invoiceNo: inv.invoice_no,
+    amount: reqAmt,
+    txnRef,
+    danpheSignature: signature,
+    successUrl: payload?.successUrl,
+    failureUrl: payload?.failureUrl,
+    websiteUrl: payload?.websiteUrl
+  }, opts);
 
   return {
     ok: true,
     status: 200,
     provider,
     providerLabel: meta.label,
+    mode: prep.mode,
     schoolId: Number(schoolId),
     invoiceId,
     invoiceNo: inv.invoice_no,
@@ -163,14 +102,11 @@ async function initiateCheckout(db, schoolId, claims, payload, authSecret = '') 
     dueRemaining: due,
     currency: 'NPR',
     txnRef,
+    pidx: prep.pidx || undefined,
     signature,
-    checkoutUrl: `${meta.checkoutBase}?txn=${encodeURIComponent(txnRef)}&amt=${reqAmt.toFixed(2)}`,
-    fields: {
-      transaction_uuid: txnRef,
-      total_amount: reqAmt.toFixed(2),
-      product_code: `DANPHE-SCH-${schoolId}`,
-      signature
-    }
+    checkoutUrl: prep.checkoutUrl,
+    postUrl: prep.postUrl,
+    fields: prep.fields
   };
 }
 
@@ -279,16 +215,32 @@ async function settleInvoicePayment(db, schoolId, userId, payload) {
 async function verifyAndSettle(db, ctx, schoolId, actorUserId, payload, authSecret = '', opts = {}) {
   const provider = String(payload?.provider || '').toLowerCase();
   const invoiceId = Number(payload?.invoiceId || 0);
-  const amount = Number(payload?.amount || 0);
-  const txnRef = String(payload?.txnRef || payload?.gatewayRef || '').trim();
+  let amount = Number(payload?.amount || 0);
+  let txnRef = String(payload?.txnRef || payload?.gatewayRef || '').trim();
   const signature = String(payload?.signature || '').trim();
 
-  if (!PROVIDER_CATALOG[provider] || !invoiceId || !amount || !txnRef) {
-    return { ok: false, status: 400, error: 'provider, invoiceId, amount and txnRef are required' };
+  if (!adapters.PROVIDER_CATALOG[provider] || !invoiceId) {
+    return { ok: false, status: 400, error: 'provider and invoiceId are required' };
   }
-  if (!verifyTxnSignature(schoolId, invoiceId, provider, amount, txnRef, signature, authSecret)) {
-    return { ok: false, status: 401, error: 'Invalid transaction verification signature' };
+
+  let verified = false;
+  if (provider === 'esewa' && payload?.esewaData) {
+    const res = adapters.verifyEsewaCallbackPayload(payload.esewaData, adapters.getGatewaySecret('esewa'));
+    if (!res.ok) return { ok: false, status: 401, error: res.error };
+    verified = true;
+    txnRef = res.gatewayRef || res.txnRef || txnRef;
+    if (!amount && res.amount > 0) amount = res.amount;
+  } else if (provider === 'khalti' && payload?.pidx && payload?.lookupLive) {
+    const res = await adapters.verifyKhaltiLookup(payload.pidx, amount, opts);
+    if (!res.ok) return { ok: false, status: 401, error: res.error };
+    verified = true;
+    txnRef = res.gatewayRef || String(payload.pidx);
+  } else {
+    if (!amount || !txnRef) return { ok: false, status: 400, error: 'provider, invoiceId, amount and txnRef are required' };
+    verified = adapters.verifyTxnSignature(schoolId, invoiceId, provider, amount, txnRef, signature, authSecret);
   }
+
+  if (!verified) return { ok: false, status: 401, error: 'Invalid transaction verification signature' };
 
   const settler = opts.collectPayment || settleInvoicePayment;
   const result = await settler(db, schoolId, actorUserId || null, {
@@ -300,20 +252,17 @@ async function verifyAndSettle(db, ctx, schoolId, actorUserId, payload, authSecr
   });
 
   if (result && result.ok === false) return result;
-  if (typeof opts.onSettled === 'function') {
-    await opts.onSettled(result);
-  } else if (ctx && typeof ctx.syncLiveKpis === 'function') {
-    await ctx.syncLiveKpis(schoolId);
-  }
+  if (typeof opts.onSettled === 'function') await opts.onSettled(result);
+  else if (ctx && typeof ctx.syncLiveKpis === 'function') await ctx.syncLiveKpis(schoolId);
   return result;
 }
 
 async function handleSignedWebhook(db, ctx, schoolId, providerRaw, rawBodyBuf, signatureHeader, payload, opts = {}) {
   const provider = String(providerRaw || '').toLowerCase();
-  if (!PROVIDER_CATALOG[provider]) {
+  if (!adapters.PROVIDER_CATALOG[provider]) {
     return { ok: false, status: 400, error: `Unsupported payment provider '${provider}'` };
   }
-  if (!verifyWebhookSignature(provider, rawBodyBuf, signatureHeader)) {
+  if (!adapters.verifyWebhookSignature(provider, rawBodyBuf, signatureHeader)) {
     return { ok: false, status: 401, error: 'Invalid gateway webhook signature' };
   }
 
@@ -334,11 +283,8 @@ async function handleSignedWebhook(db, ctx, schoolId, providerRaw, rawBodyBuf, s
   });
 
   if (result && result.ok === false) return result;
-  if (typeof opts.onSettled === 'function') {
-    await opts.onSettled(result);
-  } else if (ctx && typeof ctx.syncLiveKpis === 'function') {
-    await ctx.syncLiveKpis(schoolId);
-  }
+  if (typeof opts.onSettled === 'function') await opts.onSettled(result);
+  else if (ctx && typeof ctx.syncLiveKpis === 'function') await ctx.syncLiveKpis(schoolId);
   return { ...result, provider, verifiedSignature: true };
 }
 
@@ -390,13 +336,7 @@ ${pays.length ? `<table><thead><tr><th>Payment</th><th style="text-align:right">
 }
 
 module.exports = {
-  PROVIDER_CATALOG,
-  SUPPORTED_PROVIDERS,
-  getGatewaySecret,
-  computeWebhookSignature,
-  verifyWebhookSignature,
-  computeTxnSignature,
-  verifyTxnSignature,
+  ...adapters,
   initiateCheckout,
   settleInvoicePayment,
   verifyAndSettle,
